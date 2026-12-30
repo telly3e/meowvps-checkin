@@ -11,7 +11,7 @@
 现在的登录流程：
 
 1. 先和以前一样用已保存的 Cookie 调用 `/auth/me`。会话有效就继续用 `curl` 签到，不启动浏览器。
-2. 只有 Cookie 不存在、已失效或账号切换导致需要重新登录时，才启动 `/opt/meowvps-checkin/.venv/bin/python` 运行 `meowvps_browser_login.py`。
+2. 只有 Cookie 不存在、已失效或账号切换导致需要重新登录时，才启动 `/opt/meowvps-checkin/.venv/bin/python` 运行 `meowvps_browser_login.py`。helper 为本轮浏览器在临时 profile 下创建独立的可写 `HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`、`XDG_RUNTIME_DIR` 等目录，并关闭/重定向 crashpad；这避免 systemd 服务用户 home 为 `/nonexistent`、`ProtectHome=yes` 时 Chromium 出现 `chrome_crashpad_handler: --database is required` 并以 SIGTRAP 退出。
 3. 有头 Chromium 打开实际账户页；helper 等登录表单出现后真实输入用户名、密码并点击登录，触发站点原生的 Turnstile。
 4. 自动识别并点击 Turnstile 交互框。内置的 `turnstilePatch` Manifest V3 扩展只作用于 `challenges.cloudflare.com`，修正 CDP 鼠标事件的 `screenX/screenY`，降低被识别为自动点击的概率。
 5. 站点自己的 `fetch()` 提交 `{username,password,captcha}`。helper 观察 `/auth/login/local` 的响应；成功且是 2xx 后，只导出属于 `meowvps.com` 及其子域的 Cookie，原子写入 `0600` 的 Netscape Cookie Jar。
@@ -36,7 +36,7 @@ MEOWVPS_CHROME_PATH=/绝对路径/chrome   # 可选；系统自动检测不到�
 
 - 浏览器登录与 `curl` 签到使用同一台 VPS 的网络出口。`MEOWVPS_IP_VERSION` 只控制 `curl`；Chromium 自己选择 IPv4/IPv6。若 WARP 的 IPv6 不稳定导致浏览器加载失败，先在系统层恢复 IPv4 出口或为浏览器配置可用网络。
 - Turnstile 是服务端风控，没有“百分百通过”的固定 token。helper 会自动识别并点击交互式复选框；验证失败、超时、登录接口 429/5xx 会被标记为可重试。机房/被标记 IP 仍可能收到图片验证或直接拒绝，这类情况需要更换出口或稍后再试；helper 会明确报错，不会伪造 token，也不会跨会话缓存复用。
-- 调试重新登录时看 `journalctl -u meowvps-checkin.service -n 100 --no-pager`，会看到 `[meowvps-browser-login]` 的进度日志；凭据、Cookie 值和 Turnstile token 不会写入日志。
+- 调试重新登录时看 `journalctl -u meowvps-checkin.service -n 120 --no-pager`，会看到 `[meowvps-browser-login]` 的进度日志，包括 Python/DrissionPage/Chromium 版本；Chromium 启动失败时还会打印主进程退出码与 Chrome stderr 末尾；凭据、Cookie 值和 Turnstile token 不会写入日志。
 - Turnstile 点击逻辑与浏览器扩展改编自 MIT 许可的 [Sophomoresty/turnstile-bypass](https://github.com/Sophomoresty/turnstile-bypass)，固定提交与许可全文见 `THIRD_PARTY_NOTICES.md`、`LICENSES-turnstile-bypass-MIT.txt`。
 
 ## 一键安装 / 更新

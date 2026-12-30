@@ -208,7 +208,27 @@ class ChromiumOptionsTests(unittest.TestCase):
         self.assertNotIn("--headless", calls["args"])
         self.assertIn("--no-sandbox", calls["args"])
         self.assertIn("--disable-dev-shm-usage", calls["args"])
+        self.assertIn("--disable-crashpad", calls["args"])
+        self.assertIn("--disable-breakpad", calls["args"])
+        self.assertTrue(any(arg.startswith("--crash-dumps-dir=") for arg in calls["args"]))
         self.assertIn("--disable-blink-features=AutomationControlled", calls["args"])
+
+
+class RuntimeEnvironmentTests(unittest.TestCase):
+    def test_sets_private_writable_home_xdg_and_clears_stale_crashpad_pipe(self):
+        profile = TEST_TMP / "profile-env-test"
+        with mock.patch.dict(os.environ, {"CHROME_CRASHPAD_PIPE_NAME": "/stale/pipe"}, clear=False):
+            env = login.prepare_browser_environment(str(profile))
+            self.assertEqual(os.environ["HOME"], env["HOME"])
+            self.assertEqual(os.environ["XDG_CONFIG_HOME"], env["XDG_CONFIG_HOME"])
+            self.assertEqual(os.environ["XDG_CACHE_HOME"], env["XDG_CACHE_HOME"])
+            self.assertEqual(os.environ["XDG_RUNTIME_DIR"], env["XDG_RUNTIME_DIR"])
+            self.assertNotIn("CHROME_CRASHPAD_PIPE_NAME", os.environ)
+        for key in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "CRASH_DUMPS_DIR"):
+            self.assertTrue(Path(env[key]).is_dir(), f"{key} directory was not created")
+            self.assertTrue(str(Path(env[key])).startswith(str(profile)), f"{key} escaped the run profile")
+        if os.name == "posix":
+            self.assertEqual(os.stat(env["XDG_RUNTIME_DIR"]).st_mode & 0o777, 0o700)
 
 
 class ChromeLaunchDiagnosticsTests(unittest.TestCase):

@@ -424,6 +424,51 @@ def describe_chrome(chrome: str) -> str:
         return f"版本检测失败（{type(exc).__name__}）"
 
 
+def prepare_browser_environment(profile_dir: str) -> dict[str, str]:
+    """Point Chromium's HOME/XDG paths at private writable directories.
+
+    The systemd service runs as a system user whose passwd home is
+    /nonexistent and enables ProtectHome=yes.  Debian Chromium 156's crashpad
+    derives its database path from HOME/XDG_CONFIG_HOME; when that is not
+    writable it launches chrome_crashpad_handler without --database and the
+    main browser aborts with SIGTRAP before the DevTools port binds.
+
+    Keep every per-run state directory inside this run's mode-0700 temporary
+    profile.  We set both HOME and the XDG variables because Chromium versions
+    differ in which one they consult.  The variables are applied to this
+    helper process only; its Chrome child inherits them.
+    """
+    runtime_root = Path(profile_dir) / "runtime"
+    paths = {
+        "home": runtime_root / "home",
+        "config": runtime_root / "config",
+        "cache": runtime_root / "cache",
+        "data": runtime_root / "data",
+        "state": runtime_root / "state",
+        "run": runtime_root / "run",
+        "crash": runtime_root / "crash",
+    }
+    for path in paths.values():
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+    env_updates = {
+        "HOME": str(paths["home"]),
+        "XDG_CONFIG_HOME": str(paths["config"]),
+        "XDG_CACHE_HOME": str(paths["cache"]),
+        "XDG_DATA_HOME": str(paths["data"]),
+        "XDG_STATE_HOME": str(paths["state"]),
+        "XDG_RUNTIME_DIR": str(paths["run"]),
+    }
+    os.environ.update(env_updates)
+    # A stale crashpad pipe name from an outer launcher must not leak into the
+    # new per-run process tree.
+    os.environ.pop("CHROME_CRASHPAD_PIPE_NAME", None)
+    return {**env_updates, "CRASH_DUMPS_DIR": str(paths["crash"])}
+
+
 # Runs in the page's main world before the form is submitted.  It observes the
 # site's own login fetch without replaying credentials from Python.
 LOGIN_HOOK_JS = r"""
@@ -659,9 +704,13 @@ def build_chromium_options(chrome: str, port: int, profile_dir: str, extension_d
     )
     co.add_extension(str(extension_dir))
     co.set_timeouts(base=10, page_load=min(45, max(15, int(timeout))), script=10)
+    crash_dumps_dir = str(Path(profile_dir) / "runtime" / "crash")
     for argument in (
         "--no-sandbox",
         "--disable-dev-shm-usage",
+        "--disable-crashpad",
+        "--disable-breakpad",
+        f"--crash-dumps-dir={crash_dumps_dir}",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
@@ -758,6 +807,7 @@ def browser_login(base_url: str, cookie_jar: str, timeout: float) -> int:
         os.chmod(profile_dir, 0o700)
     except OSError:
         pass
+    prepare_browser_environment(profile_dir)
     browser = None
     recorder = ChromeLaunchRecorder(Path(profile_dir) / "chrome-launch.log")
     try:
