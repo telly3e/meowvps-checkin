@@ -58,32 +58,92 @@ ensure_not_symlink() {
 install_runtime_dependencies() {
     local need_install=0
     local command_name
+    local -a packages
 
-    for command_name in curl jq base64 flock useradd groupadd install awk; do
+    for command_name in curl jq base64 flock useradd groupadd install awk python3 Xvfb; do
         if ! command_exists "$command_name"; then
             need_install=1
         fi
     done
+    if command_exists python3 && ! python3 -c 'import venv, ensurepip' >/dev/null 2>&1; then
+        need_install=1
+    fi
 
     (( need_install == 0 )) && return 0
 
-    log "正在安装运行依赖（curl、jq、base64、flock 等）……"
+    log "正在安装运行依赖（curl、jq、Python、Xvfb 等）……"
     if command_exists apt-get; then
+        packages=(curl jq coreutils util-linux passwd gawk python3 python3-venv python3-pip xvfb)
         apt-get update
-        apt-get install -y curl jq coreutils util-linux passwd gawk
+        apt-get install -y "${packages[@]}"
     elif command_exists dnf; then
-        dnf install -y curl jq coreutils util-linux shadow-utils gawk
+        packages=(curl jq coreutils util-linux shadow-utils gawk python3 python3-pip xorg-x11-server-Xvfb)
+        dnf install -y "${packages[@]}"
     elif command_exists yum; then
-        yum install -y curl jq coreutils util-linux shadow-utils gawk
+        packages=(curl jq coreutils util-linux shadow-utils gawk python3 python3-pip xorg-x11-server-Xvfb)
+        yum install -y "${packages[@]}"
     elif command_exists apk; then
-        apk add --no-cache curl jq coreutils util-linux shadow gawk
+        packages=(curl jq coreutils util-linux shadow gawk python3 py3-pip xvfb)
+        apk add --no-cache "${packages[@]}"
     else
         die "缺少运行依赖，且未识别到 apt-get、dnf、yum 或 apk。"
     fi
 
-    for command_name in curl jq base64 flock useradd groupadd install awk; do
+    for command_name in curl jq base64 flock useradd groupadd install awk python3 Xvfb; do
         command_exists "$command_name" || die "安装依赖后仍缺少命令：$command_name"
     done
+}
+
+ensure_browser_binary() {
+    local command_name arch chrome_dir deb_path
+
+    if [[ -n "${MEOWVPS_CHROME_PATH:-}" ]]; then
+        [[ -x "${MEOWVPS_CHROME_PATH}" ]] || die "MEOWVPS_CHROME_PATH 不可执行：${MEOWVPS_CHROME_PATH}"
+        log "使用指定的 Chrome/Chromium：${MEOWVPS_CHROME_PATH}"
+        return 0
+    fi
+    for command_name in google-chrome-stable google-chrome chromium chromium-browser; do
+        if command_exists "$command_name"; then
+            log "使用已有浏览器：$(command -v "$command_name")"
+            return 0
+        fi
+    done
+
+    log "未找到 Chrome/Chromium，正在安装浏览器（Turnstile 自动登录需要）……"
+    if command_exists apt-get; then
+        if apt-cache show chromium >/dev/null 2>&1 && apt-get install -y chromium; then
+            :
+        else
+            arch="$(uname -m)"
+            [[ "$arch" == "x86_64" ]] \
+                || die "当前系统源没有可用的 Chromium；请手动安装 Chrome/Chromium 后重试。"
+            log "系统源没有可用的 Chromium，回退安装 Google Chrome 官方 .deb……"
+            chrome_dir="$(mktemp -d /tmp/meowvps-chrome.XXXXXX)"
+            deb_path="$chrome_dir/google-chrome-stable_current_amd64.deb"
+            if ! curl --fail --silent --show-error --location \
+                --proto '=https' --proto-redir '=https' \
+                --connect-timeout 15 --max-time 300 \
+                -o "$deb_path" "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" \
+                || ! apt-get install -y "$deb_path"; then
+                rm -rf -- "$chrome_dir"
+                die "Chrome/Chromium 安装失败；请手动安装后重新运行安装器。"
+            fi
+            rm -rf -- "$chrome_dir"
+        fi
+    elif command_exists dnf; then
+        dnf install -y chromium || die "Chromium 安装失败；请手动安装 Chrome/Chromium。"
+    elif command_exists yum; then
+        yum install -y chromium || die "Chromium 安装失败；请手动安装 Chrome/Chromium。"
+    elif command_exists apk; then
+        apk add --no-cache chromium || die "Chromium 安装失败；请手动安装 Chrome/Chromium。"
+    else
+        die "无法自动安装 Chrome/Chromium，请手动安装后重试。"
+    fi
+
+    for command_name in google-chrome-stable google-chrome chromium chromium-browser; do
+        command_exists "$command_name" && return 0
+    done
+    die "浏览器安装后仍未找到 Chrome/Chromium 可执行文件。"
 }
 
 can_prompt() {
@@ -210,6 +270,22 @@ prepare_config() {
             [[ "${MEOWVPS_IP_VERSION}" =~ ^(4|6|auto)$ ]] \
                 || die "MEOWVPS_IP_VERSION 只能是 4、6 或 auto。"
             printf 'MEOWVPS_IP_VERSION=%s\n' "$MEOWVPS_IP_VERSION"
+        fi
+        if [[ -n "${MEOWVPS_LOGIN_MODE:-}" ]]; then
+            [[ "${MEOWVPS_LOGIN_MODE}" =~ ^(browser|curl)$ ]] \
+                || die "MEOWVPS_LOGIN_MODE 只能是 browser 或 curl。"
+            printf 'MEOWVPS_LOGIN_MODE=%s\n' "$MEOWVPS_LOGIN_MODE"
+        fi
+        if [[ -n "${MEOWVPS_BROWSER_TIMEOUT:-}" ]]; then
+            [[ "${MEOWVPS_BROWSER_TIMEOUT}" =~ ^[0-9]+$ ]] \
+                && (( 10#${MEOWVPS_BROWSER_TIMEOUT} >= 30 && 10#${MEOWVPS_BROWSER_TIMEOUT} <= 600 )) \
+                || die "MEOWVPS_BROWSER_TIMEOUT 必须是 30–600 之间的整数（秒）。"
+            printf 'MEOWVPS_BROWSER_TIMEOUT=%s\n' "$MEOWVPS_BROWSER_TIMEOUT"
+        fi
+        if [[ -n "${MEOWVPS_CHROME_PATH:-}" ]]; then
+            [[ "${MEOWVPS_CHROME_PATH}" == /* && -x "${MEOWVPS_CHROME_PATH}" ]] \
+                || die "MEOWVPS_CHROME_PATH 必须是可执行文件的绝对路径。"
+            printf 'MEOWVPS_CHROME_PATH=%s\n' "${MEOWVPS_CHROME_PATH}"
         fi
         if [[ -n "${TELEGRAM_API_BASE_URL:-}" ]]; then
             [[ "${TELEGRAM_API_BASE_URL}" =~ ^https://[^[:space:]]+$ ]] \
@@ -369,8 +445,42 @@ install_files() {
     ensure_not_symlink "$APP_DIR"
     install -d -o root -g root -m 0755 "$APP_DIR"
     install -o root -g root -m 0755 "$TEMP_DIR/meowvps_checkin.sh" "$APP_DIR/meowvps_checkin.sh"
+    install -o root -g root -m 0755 "$TEMP_DIR/meowvps_browser_login.py" "$APP_DIR/meowvps_browser_login.py"
+    install -o root -g root -m 0644 "$TEMP_DIR/requirements-browser.txt" "$APP_DIR/requirements-browser.txt"
+    ensure_not_symlink "$APP_DIR/turnstilePatch"
+    install -d -o root -g root -m 0755 "$APP_DIR/turnstilePatch"
+    install -o root -g root -m 0644 "$TEMP_DIR/turnstilePatch/manifest.json" "$APP_DIR/turnstilePatch/manifest.json"
+    install -o root -g root -m 0644 "$TEMP_DIR/turnstilePatch/script.js" "$APP_DIR/turnstilePatch/script.js"
     install -o root -g root -m 0644 "$TEMP_DIR/meowvps-checkin.service" "$SERVICE_UNIT_PATH"
     install -o root -g root -m 0644 "$TIMER_SOURCE" "$TIMER_UNIT_PATH"
+}
+
+provision_browser_login() {
+    local venv="$APP_DIR/.venv"
+    local python_bin="$venv/bin/python"
+    local requirements="$APP_DIR/requirements-browser.txt"
+
+    ensure_not_symlink "$venv"
+    if [[ -e "$venv" && ! -d "$venv" ]]; then
+        die "浏览器登录虚拟环境路径不是目录：$venv"
+    fi
+    if [[ ! -x "$python_bin" ]]; then
+        log "创建浏览器登录虚拟环境：$venv"
+        if ! (umask 022; python3 -m venv "$venv"); then
+            die "Python 虚拟环境创建失败；请确认已安装 python3-venv / python3-pip。"
+        fi
+    fi
+    if [[ ! -f "$requirements" ]]; then
+        die "缺少浏览器登录依赖清单：$requirements"
+    fi
+
+    log "安装浏览器登录依赖（DrissionPage==4.1.1.4）……"
+    if ! (umask 022; "$python_bin" -m pip install --disable-pip-version-check --no-cache-dir --quiet --requirement "$requirements"); then
+        die "浏览器登录依赖安装失败（需要能访问 PyPI）。"
+    fi
+    chmod -R a+rX "$venv" || die "无法设置虚拟环境读取权限：$venv"
+    "$python_bin" -c 'from DrissionPage import Chromium, ChromiumOptions' \
+        || die "浏览器登录依赖校验失败。"
 }
 
 enable_timer() {
@@ -398,6 +508,7 @@ main() {
     command_exists systemd-analyze || die "此安装器需要 systemd-analyze。"
 
     install_runtime_dependencies
+    ensure_browser_binary
 
     [[ "$RAW_BASE_URL" =~ ^https://[^[:space:]]+$ ]] \
         || die "MEOWVPS_RAW_BASE_URL 必须是 HTTPS 地址。"
@@ -406,6 +517,11 @@ main() {
     prepare_config
 
     download_asset meowvps_checkin.sh "$TEMP_DIR/meowvps_checkin.sh"
+    download_asset meowvps_browser_login.py "$TEMP_DIR/meowvps_browser_login.py"
+    download_asset requirements-browser.txt "$TEMP_DIR/requirements-browser.txt"
+    install -d -m 0755 "$TEMP_DIR/turnstilePatch"
+    download_asset turnstilePatch/manifest.json "$TEMP_DIR/turnstilePatch/manifest.json"
+    download_asset turnstilePatch/script.js "$TEMP_DIR/turnstilePatch/script.js"
     download_asset "$SERVICE_UNIT" "$TEMP_DIR/$SERVICE_UNIT"
     download_asset "$TIMER_UNIT" "$TEMP_DIR/$TIMER_UNIT"
 
@@ -413,6 +529,14 @@ main() {
         || die "远端签到脚本内容校验失败。"
     bash -n "$TEMP_DIR/meowvps_checkin.sh" \
         || die "远端签到脚本语法校验失败。"
+    [[ "$(head -n 1 "$TEMP_DIR/meowvps_browser_login.py")" == *python* ]] \
+        || die "远端浏览器登录脚本内容校验失败。"
+    python3 -m py_compile "$TEMP_DIR/meowvps_browser_login.py" \
+        || die "远端浏览器登录脚本语法校验失败。"
+    grep -Fx 'DrissionPage==4.1.1.4' "$TEMP_DIR/requirements-browser.txt" >/dev/null \
+        || die "远端浏览器依赖清单校验失败。"
+    [[ -s "$TEMP_DIR/turnstilePatch/manifest.json" && -s "$TEMP_DIR/turnstilePatch/script.js" ]] \
+        || die "远端 Turnstile 扩展文件校验失败。"
     [[ "$(head -n 1 "$TEMP_DIR/$SERVICE_UNIT")" == "[Unit]" ]] \
         || die "远端 service 文件内容校验失败。"
     [[ "$(head -n 1 "$TEMP_DIR/$TIMER_UNIT")" == "[Unit]" ]] \
@@ -423,6 +547,7 @@ main() {
     ensure_state_directory
     capture_systemd_state
     install_files
+    provision_browser_login
     enable_timer
 
     printf '\n'
@@ -436,9 +561,10 @@ main() {
     printf '查看定时器：sudo systemctl list-timers --all %s\n' "$TIMER_UNIT"
     printf '查看日志：sudo journalctl -u %s -n 100 --no-pager\n' "$SERVICE_UNIT"
 
-    for command_name in curl jq base64 flock; do
+    for command_name in curl jq base64 flock python3; do
         command_exists "$command_name" || die "最终检查缺少命令：$command_name"
     done
+    [[ -x "$APP_DIR/.venv/bin/python" ]] || die "最终检查缺少浏览器登录虚拟环境。"
 }
 
 main "$@"

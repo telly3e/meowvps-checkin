@@ -1,0 +1,5 @@
+# Used only when the browser login helper has to mint a fresh Turnstile-backed session.
+# Keep pinned: DrissionPage 4.1.1.4 is the release whose ChromiumOptions/Element API
+# the helper targets. The wheel inspected for this change was:
+# drissionpage-4.1.1.4-py3-none-any.whl sha256 d1d066e732031c16b00bdc88a2f450e8400da46362597a23c8c6144e4cbb768d
+DrissionPage==4.1.1.4

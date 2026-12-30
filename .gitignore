@@ -7,3 +7,10 @@ cookies.txt
 *.cookiejar
 session-account
 *.log
+
+# Local Python/test artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+tests/.sandbox-tmp/

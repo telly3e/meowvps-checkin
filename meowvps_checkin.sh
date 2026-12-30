@@ -17,6 +17,12 @@ DEFAULT_IP_VERSION=4
 # 网络类失败（超时、5xx、429）时整体重试的次数与间隔（秒）。
 DEFAULT_RETRY_COUNT=3
 DEFAULT_RETRY_DELAY=600
+DEFAULT_LOGIN_MODE=browser
+# Turnstile 自动登录使用有头 Chromium；总等待时长（秒）。
+DEFAULT_BROWSER_TIMEOUT=150
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P)"
+DEFAULT_BROWSER_PYTHON="$SCRIPT_DIR/.venv/bin/python"
+DEFAULT_BROWSER_LOGIN_SCRIPT="$SCRIPT_DIR/meowvps_browser_login.py"
 TELEGRAM_ATTEMPTS=3
 TELEGRAM_RETRY_DELAY=10
 LAST_ERROR=""
@@ -113,6 +119,7 @@ api_error_detail() {
         login_required) code="登录状态无效，请重新登录" ;;
         too_many_requests) code="请求过于频繁，请稍后再试" ;;
         already_checked_in) code="今天已经签到" ;;
+        captcha_required|captcha_failed|captcha_unavailable) code="需要完成人机验证（登录模式需使用 browser）" ;;
     esac
     if [[ -n "$code" ]]; then
         printf '%s（HTTP %s）' "$code" "$status"
@@ -249,6 +256,59 @@ store_session_account() {
     return 0
 }
 
+browser_login() {
+    local base_url="$1"
+    local cookie_file="$2"
+    local browser_python browser_script status
+
+    browser_python="${MEOWVPS_BROWSER_PYTHON:-$DEFAULT_BROWSER_PYTHON}"
+    browser_script="${MEOWVPS_BROWSER_LOGIN_SCRIPT:-$DEFAULT_BROWSER_LOGIN_SCRIPT}"
+    if [[ ! -x "$browser_python" ]]; then
+        fail "浏览器登录运行环境不存在：$browser_python（请重新运行 install.sh）"
+        return 1
+    fi
+    if [[ ! -f "$browser_script" ]]; then
+        fail "缺少浏览器登录脚本：$browser_script（请重新运行 install.sh）"
+        return 1
+    fi
+
+    # 凭据只通过子进程环境传递，不出现在命令行参数或日志中。
+    MEOWVPS_USERNAME="$MEOWVPS_USERNAME" \
+    MEOWVPS_PASSWORD="$MEOWVPS_PASSWORD" \
+    MEOWVPS_BROWSER_TIMEOUT="${BROWSER_TIMEOUT:-$DEFAULT_BROWSER_TIMEOUT}" \
+        "$browser_python" "$browser_script" \
+        --url "$base_url" --cookie-jar "$cookie_file"
+    status=$?
+    case "$status" in
+        0)
+            if [[ ! -s "$cookie_file" ]]; then
+                fail "浏览器登录完成但 Cookie 文件为空"
+                LAST_ERROR_TRANSIENT=true
+                return 1
+            fi
+            return 0
+            ;;
+        22)
+            fail "用户名或密码错误，或账户已被禁用"
+            return 1
+            ;;
+        21)
+            fail "自动人机验证未通过或超时"
+            LAST_ERROR_TRANSIENT=true
+            return 1
+            ;;
+        23)
+            fail "浏览器登录网络请求失败"
+            LAST_ERROR_TRANSIENT=true
+            return 1
+            ;;
+        *)
+            fail "浏览器自动登录失败（退出码 $status）"
+            return 1
+            ;;
+    esac
+}
+
 run_checkin() {
     local base_url="${MEOWVPS_BASE_URL:-$DEFAULT_BASE_URL}"
     local username password login_request username_file password_file
@@ -290,27 +350,6 @@ run_checkin() {
         username="$MEOWVPS_USERNAME"
         password="$MEOWVPS_PASSWORD"
 
-        login_request="$TMP_DIR/login.request.json"
-        username_file="$TMP_DIR/login.username"
-        password_file="$TMP_DIR/login.password"
-        if ! printf '%s' "$username" > "$username_file" \
-            || ! printf '%s' "$password" > "$password_file" \
-            || ! chmod 0600 "$username_file" "$password_file"; then
-            fail "无法准备登录凭据文件"
-            return 1
-        fi
-        if ! jq -nc \
-            --rawfile username "$username_file" \
-            --rawfile password "$password_file" \
-            '{username:$username,password:$password}' > "$login_request" 2>/dev/null; then
-            fail "无法生成登录请求 JSON"
-            return 1
-        fi
-        chmod 0600 "$login_request" || {
-            fail "无法设置登录请求文件权限"
-            return 1
-        }
-
         # 不把旧账号或失效 Cookie 发送给登录接口，也避免账号切换时误用旧会话。
         : > "$COOKIE_FILE" || {
             fail "无法清理旧 Cookie 文件"
@@ -318,15 +357,50 @@ run_checkin() {
         }
         echo "现有登录会话不存在或已失效，正在重新登录。"
 
-        if ! http_json "$login_body" --no-retry \
-            -c "$COOKIE_FILE" -b "$COOKIE_FILE" \
-            -H "Accept: application/json" \
-            -H "Content-Type: application/json" \
-            -H "Origin: $base_url" \
-            -H "Referer: $base_url/account/" \
-            -X POST --data-binary "@$login_request" "$base_url/auth/login/local"; then
-            return 1
-        fi
+        case "$LOGIN_MODE" in
+            browser)
+                # 真实有头 Chromium 打开站点页面，完成 Turnstile 后由页面自身
+                # 提交登录；helper 只导出 meowvps.com 的 Cookie。
+                if ! browser_login "$base_url" "$COOKIE_FILE"; then
+                    return 1
+                fi
+                ;;
+            curl)
+                login_request="$TMP_DIR/login.request.json"
+                username_file="$TMP_DIR/login.username"
+                password_file="$TMP_DIR/login.password"
+                if ! printf '%s' "$username" > "$username_file" \
+                    || ! printf '%s' "$password" > "$password_file" \
+                    || ! chmod 0600 "$username_file" "$password_file"; then
+                    fail "无法准备登录凭据文件"
+                    return 1
+                fi
+                if ! jq -nc \
+                    --rawfile username "$username_file" \
+                    --rawfile password "$password_file" \
+                    '{username:$username,password:$password}' > "$login_request" 2>/dev/null; then
+                    fail "无法生成登录请求 JSON"
+                    return 1
+                fi
+                chmod 0600 "$login_request" || {
+                    fail "无法设置登录请求文件权限"
+                    return 1
+                }
+                if ! http_json "$login_body" --no-retry \
+                    -c "$COOKIE_FILE" -b "$COOKIE_FILE" \
+                    -H "Accept: application/json" \
+                    -H "Content-Type: application/json" \
+                    -H "Origin: $base_url" \
+                    -H "Referer: $base_url/account/" \
+                    -X POST --data-binary "@$login_request" "$base_url/auth/login/local"; then
+                    return 1
+                fi
+                ;;
+            *)
+                fail "MEOWVPS_LOGIN_MODE 只能是 browser 或 curl"
+                return 1
+                ;;
+        esac
 
         if ! http_json "$me_body" \
             -c "$COOKIE_FILE" -b "$COOKIE_FILE" \
@@ -492,6 +566,24 @@ if ! command -v jq >/dev/null 2>&1; then
     echo "签到失败：缺少 jq，请先安装。" >&2
     exit 1
 fi
+
+LOGIN_MODE="${MEOWVPS_LOGIN_MODE:-$DEFAULT_LOGIN_MODE}"
+case "$LOGIN_MODE" in
+    browser)
+        BROWSER_TIMEOUT="${MEOWVPS_BROWSER_TIMEOUT:-$DEFAULT_BROWSER_TIMEOUT}"
+        if [[ ! "$BROWSER_TIMEOUT" =~ ^[0-9]+$ ]] || (( 10#$BROWSER_TIMEOUT < 30 || 10#$BROWSER_TIMEOUT > 600 )); then
+            echo "签到失败：MEOWVPS_BROWSER_TIMEOUT 必须是 30–600 之间的整数（秒）。" >&2
+            exit 1
+        fi
+        BROWSER_TIMEOUT=$((10#$BROWSER_TIMEOUT))
+        export MEOWVPS_BROWSER_TIMEOUT="$BROWSER_TIMEOUT"
+        ;;
+    curl) ;;
+    *)
+        echo "签到失败：MEOWVPS_LOGIN_MODE 只能是 browser 或 curl。" >&2
+        exit 1
+        ;;
+esac
 
 TIMEOUT="${MEOWVPS_TIMEOUT:-$DEFAULT_TIMEOUT}"
 if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
