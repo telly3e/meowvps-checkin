@@ -211,5 +211,50 @@ class ChromiumOptionsTests(unittest.TestCase):
         self.assertIn("--disable-blink-features=AutomationControlled", calls["args"])
 
 
+class ChromeLaunchDiagnosticsTests(unittest.TestCase):
+    class FakeProcess:
+        def __init__(self, returncode):
+            self.pid = 43210
+            self._returncode = returncode
+
+        def poll(self):
+            return self._returncode
+
+    def test_reports_exited_process_and_sanitized_log_tail(self):
+        log_path = TEST_TMP / "chrome-launch-test.log"
+        try:
+            log_path.write_bytes(b"first line\r\nERROR:zygote_host_impl_linux.cc Missing library\x00\r\nlast line\r\n")
+            recorder = login.ChromeLaunchRecorder(log_path)
+            recorder.proc = self.FakeProcess(127)
+            status, tail = recorder.diagnostics()
+            self.assertIn("退出码 127", status)
+            self.assertIn("ERROR:zygote_host_impl_linux.cc Missing library", tail)
+            self.assertIn("last line", tail)
+            self.assertNotIn("\x00", tail)
+        finally:
+            if log_path.exists():
+                log_path.unlink()
+
+    def test_reports_running_process_when_devtools_never_opens(self):
+        log_path = TEST_TMP / "chrome-launch-running.log"
+        try:
+            log_path.write_text("", encoding="utf-8")
+            recorder = login.ChromeLaunchRecorder(log_path)
+            recorder.proc = self.FakeProcess(None)
+            status, tail = recorder.diagnostics()
+            self.assertIn("仍在运行", status)
+            self.assertIn("43210", status)
+            self.assertEqual(tail, "")
+        finally:
+            if log_path.exists():
+                log_path.unlink()
+
+    def test_reports_missing_hook_and_empty_log(self):
+        recorder = login.ChromeLaunchRecorder(TEST_TMP / "does-not-exist.log")
+        status, tail = recorder.diagnostics()
+        self.assertIn("未捕获到 Chrome 启动输出", status)
+        self.assertEqual(tail, "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

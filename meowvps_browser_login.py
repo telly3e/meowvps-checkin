@@ -25,6 +25,7 @@ import contextlib
 import json
 import os
 import random
+import signal
 import shutil
 import socket
 import subprocess
@@ -282,6 +283,145 @@ def write_private_cookie_jar(path: str, text: str) -> None:
                 os.unlink(tmp_name)
             except FileNotFoundError:
                 pass
+
+
+class ChromeLaunchRecorder:
+    """Capture the Chromium process DrissionPage normally launches with DEVNULL.
+
+    DrissionPage 4.1.1.4's ``_run_browser`` discards stdout/stderr and keeps no
+    process handle, so a BrowserConnectError only says that the DevTools port
+    did not come up.  For a VPS this is undiagnosable.  The pinned library calls
+    this hook to spawn Chrome; we spawn the same argv with output redirected to
+    the private temporary profile, retain the Popen handle, and can report its
+    exit code and last log lines on failure.  The original hook is restored
+    immediately after Chromium() construction.
+    """
+
+    def __init__(self, log_path: Path):
+        self.log_path = log_path
+        self.log_stream: Any = None
+        self.proc: Optional[subprocess.Popen] = None
+        self._original_run_browser: Any = None
+        self._browser_module: Any = None
+
+    def attach(self) -> bool:
+        try:
+            from DrissionPage._functions import browser as drission_browser
+
+            self._browser_module = drission_browser
+            self._original_run_browser = drission_browser._run_browser
+            drission_browser._run_browser = self._run_browser
+            return True
+        except Exception as exc:
+            log(f"无法启用 Chrome 启动日志捕获（{type(exc).__name__}），继续正常启动。")
+            return False
+
+    def restore(self) -> None:
+        if self._browser_module is not None and self._original_run_browser is not None:
+            try:
+                self._browser_module._run_browser = self._original_run_browser
+            except Exception:
+                pass
+        self._browser_module = None
+        self._original_run_browser = None
+
+    def _run_browser(self, port: int, executable_path: str, args: Iterable[str]) -> subprocess.Popen:
+        base = Path(executable_path)
+        executable = str(base / "chrome") if base.is_dir() else str(executable_path)
+        argv = [executable, f"--remote-debugging-port={port}", *list(args)]
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_stream = open(self.log_path, "ab", buffering=0)
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": self.log_stream,
+            "stderr": subprocess.STDOUT,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        self.proc = subprocess.Popen(argv, **popen_kwargs)
+        return self.proc
+
+    def diagnostics(self) -> tuple[str, str]:
+        """Return (process status, sanitized log tail) without credential content."""
+        if self.proc is None:
+            return "未捕获到 Chrome 启动输出（DrissionPage 启动钩子未生效）", self._read_tail()
+        code = self.proc.poll()
+        if code is None:
+            status = f"Chrome 主进程仍在运行（PID {self.proc.pid}），但 DevTools 端口未就绪"
+        else:
+            status = f"Chrome 主进程已退出（退出码 {code}）"
+        return status, self._read_tail()
+
+    def _read_tail(self, max_chars: int = 3500, max_lines: int = 35) -> str:
+        try:
+            if self.log_stream is not None:
+                self.log_stream.flush()
+        except Exception:
+            pass
+        try:
+            raw = self.log_path.read_bytes()
+        except OSError:
+            return ""
+        text = raw.decode("utf-8", errors="replace").replace("\x00", "")
+        lines = []
+        for line in text.splitlines():
+            cleaned = "".join(ch if (ch == "\t" or ord(ch) >= 32) else " " for ch in line).rstrip()
+            if cleaned:
+                lines.append(cleaned[:500])
+        return "\n".join(lines[-max_lines:])[-max_chars:]
+
+    def cleanup(self) -> None:
+        """Close the captured process group and log stream after success/failure."""
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                try:
+                    if os.name == "posix":
+                        os.killpg(self.proc.pid, signal.SIGTERM)
+                    else:
+                        self.proc.terminate()
+                    self.proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        if os.name == "posix":
+                            os.killpg(self.proc.pid, signal.SIGKILL)
+                        else:
+                            self.proc.kill()
+                        self.proc.wait(timeout=2)
+                    except Exception:
+                        pass
+            elif os.name == "posix":
+                # The main process may already be gone while a renderer/zygote
+                # remains in its process group; sweep any such child.
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        if self.log_stream is not None:
+            try:
+                self.log_stream.close()
+            except Exception:
+                pass
+            self.log_stream = None
+
+
+def describe_chrome(chrome: str) -> str:
+    """Return a short, log-safe description of the selected browser binary."""
+    try:
+        completed = subprocess.run(
+            [chrome, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+            text=True,
+            errors="replace",
+        )
+        first_line = next((line.strip() for line in completed.stdout.splitlines() if line.strip()), "")
+        if first_line:
+            return first_line[:160]
+        return f"版本未知（exit={completed.returncode}）"
+    except Exception as exc:
+        return f"版本检测失败（{type(exc).__name__}）"
 
 
 # Runs in the page's main world before the form is submitted.  It observes the
@@ -599,12 +739,18 @@ def browser_login(base_url: str, cookie_jar: str, timeout: float) -> int:
         raise BrowserLoginError(EXIT_CONFIG, "缺少 turnstilePatch 浏览器扩展文件，请重新运行 install.sh")
 
     try:
+        import DrissionPage as drission_package
         from DrissionPage import Chromium
     except Exception as exc:
         raise BrowserLoginError(EXIT_CONFIG, "未安装 DrissionPage 浏览器登录依赖，请重新运行 install.sh") from exc
 
     host = urlsplit(base_url).hostname or ""
     account_url = account_login_url(base_url)
+    log(
+        f"运行环境：Python {'.'.join(map(str, sys.version_info[:3]))}，"
+        f"DrissionPage {getattr(drission_package, '__version__', 'unknown')}，"
+        f"浏览器 {chrome}（{describe_chrome(chrome)}）"
+    )
     log(f"启动有头 Chromium 打开 {account_url}（Turnstile 自动验证）…")
 
     profile_dir = tempfile.mkdtemp(prefix="meowvps-browser-")
@@ -613,12 +759,24 @@ def browser_login(base_url: str, cookie_jar: str, timeout: float) -> int:
     except OSError:
         pass
     browser = None
+    recorder = ChromeLaunchRecorder(Path(profile_dir) / "chrome-launch.log")
     try:
         with virtual_display():
             port = _free_local_port()
             co = build_chromium_options(chrome, port, profile_dir, extension_dir, timeout)
+            recorder.attach()
             try:
                 browser = Chromium(co)
+            except Exception as exc:
+                detail = " ".join(str(exc).split())[:300] or "<empty>"
+                status, tail = recorder.diagnostics()
+                log(f"Chrome 启动诊断：{detail}；{status}")
+                if tail:
+                    log("Chrome stderr/stdout 末尾：\n" + tail)
+                raise BrowserLoginError(EXIT_LOGIN, f"Chromium 启动失败：{status}") from exc
+            finally:
+                recorder.restore()
+            try:
                 tabs = browser.get_tabs()
                 if not tabs:
                     raise BrowserLoginError(EXIT_NETWORK, "浏览器未创建标签页")
@@ -644,10 +802,17 @@ def browser_login(base_url: str, cookie_jar: str, timeout: float) -> int:
             except BrowserLoginError:
                 raise
             except Exception as exc:
+                detail = " ".join(str(exc).split())[:300] or "<empty>"
                 text = str(exc)
+                if type(exc).__name__ == "BrowserConnectError" or (recorder.proc is not None and browser is None):
+                    status, tail = recorder.diagnostics()
+                    log(f"Chrome 启动诊断：{detail}；{status}")
+                    if tail:
+                        log("Chrome stderr/stdout 末尾：\n" + tail)
+                    raise BrowserLoginError(EXIT_LOGIN, f"Chromium 启动失败：{status}") from exc
                 if "timeout" in text.lower() or "net::ERR" in text or "HTTP" in text:
-                    raise BrowserLoginError(EXIT_NETWORK, f"浏览器加载或网络请求失败（{type(exc).__name__}）") from exc
-                raise BrowserLoginError(EXIT_LOGIN, f"浏览器登录失败（{type(exc).__name__}）") from exc
+                    raise BrowserLoginError(EXIT_NETWORK, f"浏览器加载或网络请求失败（{type(exc).__name__}: {detail}）") from exc
+                raise BrowserLoginError(EXIT_LOGIN, f"浏览器登录失败（{type(exc).__name__}: {detail}）") from exc
             finally:
                 if browser is not None:
                     try:
@@ -655,6 +820,7 @@ def browser_login(base_url: str, cookie_jar: str, timeout: float) -> int:
                     except Exception:
                         pass
     finally:
+        recorder.cleanup()
         shutil.rmtree(profile_dir, ignore_errors=True)
 
 
